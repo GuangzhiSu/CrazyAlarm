@@ -35,24 +35,60 @@ final class AlarmScheduler: AlarmSchedulingBackend {
         }
         let recurrence: Alarm.Schedule.Relative.Recurrence = weekdays.isEmpty ? .never : .weekly(weekdays)
         let schedule = Alarm.Schedule.relative(.init(time: .init(hour: alarm.hour, minute: alarm.minute), repeats: recurrence))
+        let configuration = Self.configuration(alarmID: alarm.id, title: alarm.title,
+                                               soundFile: Self.soundFile(for: alarm), schedule: schedule)
+        _ = try await manager.schedule(id: alarm.id, configuration: configuration)
+    }
+
+    static func soundFile(for alarm: AlarmRecord) -> String { alarm.sound.alertFileName ?? "MorningSpark.wav" }
+
+    /// Shared by the original alarm and its follow-ups. The system slide-to-stop control cannot be
+    /// removed, so it runs `RingAgainIntent`, which re-arms a follow-up until the missions are done.
+    static func configuration(alarmID: UUID, title: String, soundFile: String, schedule: Alarm.Schedule,
+                              isFollowUp: Bool = false) -> AlarmManager.AlarmConfiguration<CrazyAlarmMetadata> {
+        let shownTitle = LocalizedStringResource(stringLiteral: isFollowUp ? "任务未完成 · \(title)" : title)
         let button = AlarmButton(text: "完成任务", textColor: .white, systemImageName: "brain.head.profile")
         let alert: AlarmPresentation.Alert
         if #available(iOS 26.1, *) {
-            alert = AlarmPresentation.Alert(title: LocalizedStringResource(stringLiteral: alarm.title),
+            alert = AlarmPresentation.Alert(title: shownTitle,
                                             secondaryButton: button, secondaryButtonBehavior: .custom)
         } else {
-            alert = AlarmPresentation.Alert(title: LocalizedStringResource(stringLiteral: alarm.title),
-                                            stopButton: AlarmButton(text: "停止", textColor: .white, systemImageName: "stop.circle"),
+            alert = AlarmPresentation.Alert(title: shownTitle,
+                                            stopButton: AlarmButton(text: "稍后再响", textColor: .white, systemImageName: "repeat"),
                                             secondaryButton: button, secondaryButtonBehavior: .custom)
         }
         let attributes = AlarmAttributes(presentation: AlarmPresentation(alert: alert),
-                                         metadata: CrazyAlarmMetadata(alarmID: alarm.id.uuidString),
+                                         metadata: CrazyAlarmMetadata(alarmID: alarmID.uuidString),
                                          tintColor: Color(red: 0.18, green: 0.8, blue: 0.88))
-        let configuration = AlarmManager.AlarmConfiguration<CrazyAlarmMetadata>.alarm(
-            schedule: schedule, attributes: attributes,
-            secondaryIntent: OpenQuizIntent(alarmID: alarm.id.uuidString),
-            sound: .named(alarm.sound.alertFileName ?? "MorningSpark.wav"))
-        _ = try await manager.schedule(id: alarm.id, configuration: configuration)
+        return .alarm(schedule: schedule, attributes: attributes,
+                      stopIntent: RingAgainIntent(alarmID: alarmID.uuidString, alarmTitle: title, soundFile: soundFile),
+                      secondaryIntent: OpenQuizIntent(alarmID: alarmID.uuidString),
+                      sound: .named(soundFile))
+    }
+
+    /// Replaces any pending follow-up for `alarmID` with a one-shot alert `delay` seconds from now.
+    static func scheduleFollowUp(alarmID: UUID, title: String, soundFile: String, after delay: TimeInterval) async throws {
+        let manager = AlarmManager.shared
+        guard manager.authorizationState == .authorized else { throw SchedulingError.permissionDenied }
+        let followUpID = FollowUpAlarm.id(for: alarmID)
+        if try manager.alarms.contains(where: { $0.id == followUpID }) { try manager.cancel(id: followUpID) }
+        let schedule = Alarm.Schedule.fixed(Date().addingTimeInterval(delay))
+        let followUp = Self.configuration(alarmID: alarmID, title: title, soundFile: soundFile,
+                                          schedule: schedule, isFollowUp: true)
+        _ = try await manager.schedule(id: followUpID, configuration: followUp)
+    }
+
+    func scheduleFollowUp(for alarm: AlarmRecord, after delay: TimeInterval) async throws {
+        try await Self.scheduleFollowUp(alarmID: alarm.id, title: alarm.title,
+                                        soundFile: Self.soundFile(for: alarm), after: delay)
+    }
+
+    func cancelFollowUp(for id: UUID) throws { try cancel(FollowUpAlarm.id(for: id)) }
+
+    /// Silences the system alert of the alarm or of its follow-up; the in-app loop takes over.
+    func stopRinging(_ id: UUID) throws {
+        try stopIfAlerting(id)
+        try stopIfAlerting(FollowUpAlarm.id(for: id))
     }
 
     func cancel(_ id: UUID) throws {

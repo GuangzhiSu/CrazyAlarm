@@ -2,6 +2,12 @@
 
 A native SwiftUI alarm app for iPhone, targeting iOS 26+ and iPhone 17 Pro Max. The interface features a dark background, cyan mission cards, and a red save button.
 
+## Version 1.1.2: Missions Are the Only Way to Turn an Alarm Off
+
+- Using the Lock Screen slide-to-stop control no longer ends the alarm. AlarmKit cannot hide that control, so stopping it now runs an intent that sets the alarm to ring again 60 seconds later, titled "任务未完成". This repeats every time until every mission is completed in the app. On iOS 26.0, the system stop button is labeled "稍后再响".
+- While a mission is open, a follow-up system alarm always stays scheduled and the app keeps pushing it back. If you leave the app, the follow-up rings 60 seconds later. If you force-quit the app or the music is silenced, it rings within about 90 seconds.
+- Finishing every mission cancels the follow-up. A recurring alarm still rings again on its next scheduled day.
+
 ## Version 1.1.1: Permission Checks and Reliable Alarm Updates
 
 - Editing only missions or quiz answers preserves an existing system alarm instead of scheduling the same ID again. Time, recurrence, title, and sound changes replace that alarm, with rollback if scheduling or saving fails.

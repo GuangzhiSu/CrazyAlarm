@@ -11,7 +11,9 @@ struct CrazyAlarmApp: App {
                 .preferredColorScheme(.dark)
                 .tint(Theme.cyan)
                 .task { store.observe(); store.becameActive() }
-                .onChange(of: scenePhase) { _, phase in if phase == .active { store.becameActive() } }
+                .onChange(of: scenePhase) { _, phase in
+                    if phase == .active { store.becameActive() } else { store.leftForeground() }
+                }
         }
     }
 }

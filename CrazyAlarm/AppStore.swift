@@ -44,6 +44,7 @@ final class AppStore {
     private let music = MusicPlayer()
     private var observationTask: Task<Void, Never>?
     private var authorizationTask: Task<Void, Never>?
+    private var followUpTask: Task<Void, Never>?
     private var persistenceLocked = false
 
     private static var fileURL: URL {
@@ -108,7 +109,8 @@ final class AppStore {
 
     private func handleSystemAlarms(_ systemAlarms: [Alarm]) {
         for system in systemAlarms where system.state == .alerting {
-            if let alarm = alarms.first(where: { $0.id == system.id }) { begin(alarm, preview: false) }
+            // Follow-up alerts carry a derived ID; both resolve to the same alarm and missions.
+            if let alarm = FollowUpAlarm.owner(of: system.id, in: alarms) { begin(alarm, preview: false) }
         }
     }
 
@@ -177,6 +179,7 @@ final class AppStore {
         do {
             guard !persistenceLocked else { throw StoreError.unreadable }
             try scheduler.cancel(alarm.id)
+            try scheduler.cancelFollowUp(for: alarm.id)
             let updated = alarms.filter { $0.id != alarm.id }
             do { try persist(alarms: updated, challenge: nil, queue: queue) }
             catch { await restoreSchedule(alarm, id: alarm.id); throw error }
@@ -187,7 +190,11 @@ final class AppStore {
     func begin(_ alarm: AlarmRecord, preview: Bool) {
         guard !persistenceLocked else { errorMessage = StoreError.unreadable.localizedDescription; return }
         if let challenge {
-            if challenge.alarm.id == alarm.id { return }
+            if challenge.alarm.id == alarm.id {
+                // The same alarm (or its follow-up) is alerting again: hand it back to the in-app loop.
+                if !challenge.isPreview, !preview { startMusic(for: challenge) }
+                return
+            }
             if !preview, !queue.contains(where: { $0.id == alarm.id }) {
                 var pending = queue; pending.append(alarm)
                 do { try persist(alarms: alarms, challenge: challenge, queue: pending); queue = pending }
@@ -206,11 +213,40 @@ final class AppStore {
 
     private func startMusic(for challenge: ActiveChallenge) {
         do {
-            try music.ring(challenge.alarm.sound)
+            if !music.isRinging { try music.ring(challenge.alarm.sound) }
             // Hand off the system alert to an uninterrupted local loop only AFTER playback starts.
             // A preview never stops a real system alarm with the same record ID.
-            if !challenge.isPreview { try scheduler.stopIfAlerting(challenge.alarm.id) }
+            if !challenge.isPreview {
+                try scheduler.stopRinging(challenge.alarm.id)
+                keepFollowUpArmed(for: challenge.alarm)
+            }
         } catch { errorMessage = "音频启动或切换失败：\(error.localizedDescription)" }
+    }
+
+    /// Dead-man switch: while missions are unfinished a follow-up system alarm is always pending.
+    /// The foreground loop keeps pushing it back; if the app is suspended, killed, or the music is
+    /// silenced, the push-backs stop and the system alarm rings again.
+    private func keepFollowUpArmed(for alarm: AlarmRecord) {
+        followUpTask?.cancel()
+        followUpTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, let challenge = self.challenge, !challenge.isPreview,
+                      challenge.alarm.id == alarm.id else { return }
+                await self.armFollowUp(for: alarm, after: FollowUpAlarm.foregroundDelay)
+                try? await Task.sleep(for: .seconds(FollowUpAlarm.refreshInterval))
+            }
+        }
+    }
+
+    private func armFollowUp(for alarm: AlarmRecord, after delay: TimeInterval) async {
+        do { try await scheduler.scheduleFollowUp(for: alarm, after: delay) }
+        catch { notice = "无法预约再次响铃，请保持 App 在前台直到完成任务：\(error.localizedDescription)" }
+    }
+
+    /// Leaving the app (Home, app switcher, lock) with unfinished missions shortens the follow-up.
+    func leftForeground() {
+        guard let challenge, !challenge.isPreview else { return }
+        Task { await armFollowUp(for: challenge.alarm, after: FollowUpAlarm.ringAgainDelay) }
     }
 
     @discardableResult
@@ -250,7 +286,13 @@ final class AppStore {
     func finish() {
         guard let challenge, challenge.session.isComplete else { return }
         do {
-            if !challenge.isPreview { try scheduler.stopIfAlerting(challenge.alarm.id) }
+            if !challenge.isPreview {
+                // Record completion first so a late stop callback can never re-arm a follow-up.
+                UserDefaults.standard.set(Date(), forKey: FollowUpAlarm.completionKey(for: challenge.alarm.id))
+                followUpTask?.cancel(); followUpTask = nil
+                try scheduler.stopRinging(challenge.alarm.id)
+                try scheduler.cancelFollowUp(for: challenge.alarm.id)
+            }
             try persist(alarms: alarms, challenge: nil, queue: queue)
             music.stop()
             self.challenge = nil

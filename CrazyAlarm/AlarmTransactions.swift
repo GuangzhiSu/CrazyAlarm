@@ -64,3 +64,41 @@ enum AlarmUpdateTransaction {
         }
     }
 }
+
+/// Follow-up ("ring again") alarms keep an unfinished wake mission alive after the system
+/// slide-to-stop control is used. AlarmKit cannot hide that control, so every stop without
+/// finishing the missions schedules another one-shot alert under a derived, reversible ID.
+enum FollowUpAlarm {
+    /// Delay before a dismissed, unfinished alarm rings again.
+    static let ringAgainDelay: TimeInterval = 60
+    /// While a mission is open in the foreground the follow-up is pushed back on this cadence,
+    /// so it only fires if the app is suspended, killed or the music is otherwise silenced.
+    static let refreshInterval: TimeInterval = 30
+    static let foregroundDelay: TimeInterval = 90
+    /// A stop reported this soon after completion is ignored so a finished alarm never re-arms.
+    static let completionGrace: TimeInterval = 120
+
+    private static let mask: [UInt8] = [0x5A, 0xC3, 0x17, 0xE9, 0x2B, 0x84, 0x0F, 0x00,
+                                        0x00, 0x00, 0x66, 0x91, 0x3D, 0xB2, 0x48, 0xF5]
+
+    /// Involution: `id(for: id(for: x)) == x`, so either side can be recovered without storage.
+    static func id(for alarmID: UUID) -> UUID {
+        var bytes = alarmID.uuid
+        withUnsafeMutableBytes(of: &bytes) { raw in
+            for index in raw.indices { raw[index] ^= mask[index] }
+        }
+        return UUID(uuid: bytes)
+    }
+
+    /// Resolves a system alarm ID (original or follow-up) to the alarm record it belongs to.
+    static func owner(of systemID: UUID, in alarms: [AlarmRecord]) -> AlarmRecord? {
+        alarms.first(where: { $0.id == systemID }) ?? alarms.first(where: { id(for: $0.id) == systemID })
+    }
+
+    static func shouldRingAgain(completedAt: Date?, now: Date = Date()) -> Bool {
+        guard let completedAt else { return true }
+        return now.timeIntervalSince(completedAt) > completionGrace || now < completedAt
+    }
+
+    static func completionKey(for alarmID: UUID) -> String { "missionCompletedAt.\(alarmID.uuidString)" }
+}
